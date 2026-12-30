@@ -298,22 +298,22 @@ static std::unordered_map<std::wstring, std::wstring> ParseGeneralSection(const 
 static void WriteDefaultIni(const std::wstring& iniPath) {
     static const char* kDefaultIni =
         "; Priconne DMM FPS Unlocker 配置文件 (pcr_fps.ini)\r\n"
-        "; 游戏前台热键: F9 切换档位 | F10 开关解锁/原版 | F11 热重载配置\r\n"
+        "; 游戏前台热键: F9 切换档位 | F10 开关解锁 | F11 重载配置\r\n"
         "\r\n"
         "[General]\r\n"
-        "; 目标帧率: 0=自动采用主显示器刷新率, -1=无限制, 或指定数值如 60 / 120 / 144\r\n"
+        "; 目标帧率: 0=主显示器刷新率, -1=无限制, 或具体数值如 60 / 120 / 144\r\n"
         "fps = 0\r\n"
         "\r\n"
-        "; F9 循环切换档位 (逗号分隔; 0=主显示器刷新率并自动去重, -1=无限制)\r\n"
+        "; F9 循环档位 (逗号分隔; 0=主显示器刷新率并自动去重, -1=无限制)\r\n"
         "presets = 60, 120, 0, -1\r\n"
         "\r\n"
-        "; 默认开启解锁: 1=开启, 0=关闭(原版帧率)\r\n"
+        "; 默认开启解锁: 1=开启, 0=关闭\r\n"
         "enabled = 1\r\n"
         "\r\n"
-        "; 窗口切后台时自动降帧: 0=不降帧, 例如 30=后台降到 30fps\r\n"
+        "; 窗口切后台时降帧: 0=不降帧, 例如 30=后台降到 30fps\r\n"
         "background_fps = 0\r\n"
         "\r\n"
-        "; 在游戏窗口标题栏显示实时 FPS 与当前档位: 1=显示, 0=隐藏\r\n"
+        "; 在游戏窗口标题栏显示实时帧率与档位: 1=显示, 0=隐藏\r\n"
         "show_fps_in_title = 1\r\n"
         "\r\n"
         "; 热键虚拟键码 (十六进制或十进制, 0=禁用): 0x78=F9, 0x79=F10, 0x7A=F11\r\n"
@@ -321,7 +321,7 @@ static void WriteDefaultIni(const std::wstring& iniPath) {
         "toggle_key = 0x79\r\n"
         "reload_key = 0x7A\r\n"
         "\r\n"
-        "; 运行日志 (排查问题时改为 1 并按 F11): 1=写入 pcr_fps.log, 0=关闭\r\n"
+        "; 运行日志: 1=写入 pcr_fps.log, 0=关闭\r\n"
         "log = 0\r\n";
 
     HANDLE hFile = CreateFileW(iniPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
