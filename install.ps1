@@ -1,0 +1,52 @@
+﻿param(
+    [string]$GameDir = "",
+    [switch]$OverwriteConfig
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$DistDir = Join-Path $Root "dist"
+
+if (-not $GameDir) {
+    $dmmCnf = Join-Path $env:APPDATA "dmmgameplayer5\dmmgame.cnf"
+    if (Test-Path $dmmCnf) {
+        $cfg = Get-Content -Raw -Encoding UTF8 $dmmCnf | ConvertFrom-Json
+        $entry = $cfg.contents | Where-Object { $_.productId -eq "priconner" } | Select-Object -First 1
+        if ($entry -and $entry.detail.path) {
+            $GameDir = $entry.detail.path
+        }
+    }
+}
+
+if (-not $GameDir -or -not (Test-Path (Join-Path $GameDir "PrincessConnectReDive.exe"))) {
+    throw "未找到日服 DMM 客户端目录，请通过 -GameDir 手动指定包含 PrincessConnectReDive.exe 的目录。"
+}
+
+$dllSrc = Join-Path $DistDir "dxgi.dll"
+$iniSrc = Join-Path $DistDir "pcr_fps.ini"
+if (-not (Test-Path $dllSrc)) {
+    throw "未找到编译产物 $dllSrc，请先运行 build.ps1。"
+}
+
+$running = Get-Process -Name "PrincessConnectReDive" -ErrorAction SilentlyContinue
+if ($running) {
+    Write-Warning "检测到 PrincessConnectReDive.exe 正在运行 (PID=$($running.Id))。若旧版 dxgi.dll 已被加载，需先关闭游戏后再覆盖。"
+}
+
+# Remove legacy proxy DLLs if present
+foreach ($old in @("version.dll", "winhttp.dll")) {
+    $p = Join-Path $GameDir $old
+    if (Test-Path $p) { Remove-Item -Force $p }
+}
+
+Copy-Item -Force $dllSrc (Join-Path $GameDir "dxgi.dll")
+$iniDst = Join-Path $GameDir "pcr_fps.ini"
+if ($OverwriteConfig -or -not (Test-Path $iniDst)) {
+    Copy-Item -Force $iniSrc $iniDst
+    Write-Host "已写入默认配置: $iniDst"
+} else {
+    Write-Host "保留现有配置: $iniDst"
+}
+
+Write-Host "安装完成: $GameDir\dxgi.dll"
+Write-Host "重启日服 DMM 客户端即可生效；卸载请运行 uninstall.ps1 或直接删除 dxgi.dll。"
