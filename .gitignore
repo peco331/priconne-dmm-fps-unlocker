@@ -5,3 +5,5 @@ dist/
 *.pdb
 *.lib
 *.exp
+*.res
+*.exe

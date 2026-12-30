@@ -5,10 +5,22 @@ $BuildDir = Join-Path $Root "build"
 $DistDir = Join-Path $Root "dist"
 New-Item -ItemType Directory -Force -Path $BuildDir, $DistDir | Out-Null
 
+$VersionFile = Join-Path $Root "VERSION"
+if (-not (Test-Path $VersionFile)) {
+    throw "VERSION file not found at $VersionFile"
+}
+$Version = (Get-Content -Raw -Encoding UTF8 $VersionFile).Trim()
+if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Invalid SemVer in VERSION: '$Version'"
+}
+
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-$vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$vsPath = $null
+if (Test-Path $vswhere) {
+    $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+}
 if (-not $vsPath) {
-    throw "VS2022 Build Tools (x64) not found."
+    throw "Visual Studio C++ Build Tools (x64) not found."
 }
 $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
 
@@ -27,7 +39,7 @@ cl /nologo /c /O2 /MT /W3 /utf-8 /DWIN32_LEAN_AND_MEAN /I"$Root\third_party\minh
   "$Root\third_party\minhook\src\hde\hde64.c"
 if errorlevel 1 exit /b 1
 
-cl /nologo /c /O2 /MT /EHsc /std:c++17 /W4 /utf-8 /DWIN32_LEAN_AND_MEAN /I"$Root\third_party\minhook\include" /I"$Root\src" /Fo"$BuildDir\\" ^
+cl /nologo /c /O2 /MT /EHsc /std:c++17 /W4 /utf-8 /DWIN32_LEAN_AND_MEAN /DPCR_FPS_VERSION=\"$Version\" /I"$Root\third_party\minhook\include" /I"$Root\src" /Fo"$BuildDir\\" ^
   "$Root\src\dxgi_proxy.cpp" ^
   "$Root\src\config.cpp" ^
   "$Root\src\main.cpp"
@@ -54,5 +66,5 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Copy-Item -Force (Join-Path $Root "pcr_fps.ini") (Join-Path $DistDir "pcr_fps.ini")
-Write-Host "Build succeeded: $DistDir\dxgi.dll"
+Write-Host "Build succeeded (v$Version): $DistDir\dxgi.dll"
 Get-Item (Join-Path $DistDir "dxgi.dll"), (Join-Path $DistDir "pcr_fps.ini") | Select-Object Name, Length, LastWriteTime

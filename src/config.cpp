@@ -11,26 +11,6 @@
 #include <unordered_map>
 #include <vector>
 
-const char* FpsModeToString(FpsMode m) {
-    switch (m) {
-        case FpsMode::Smart:  return "smart";
-        case FpsMode::Always: return "always";
-        case FpsMode::Cap60:  return "cap60";
-        case FpsMode::Off:    return "off";
-        default:              return "smart";
-    }
-}
-
-FpsMode NextFpsMode(FpsMode m) {
-    switch (m) {
-        case FpsMode::Smart:  return FpsMode::Always;
-        case FpsMode::Always: return FpsMode::Cap60;
-        case FpsMode::Cap60:  return FpsMode::Off;
-        case FpsMode::Off:
-        default:              return FpsMode::Smart;
-    }
-}
-
 int QueryPrimaryRefreshRate() {
     DEVMODEW dm = {};
     dm.dmSize = sizeof(dm);
@@ -38,6 +18,16 @@ int QueryPrimaryRefreshRate() {
         return static_cast<int>(dm.dmDisplayFrequency);
     }
     return 60;
+}
+
+int ResolveFpsValue(int rawFps, int refreshRate) {
+    if (rawFps == 0) {
+        return std::clamp(refreshRate, 30, 1000);
+    }
+    if (rawFps < 0) {
+        return -1;
+    }
+    return std::clamp(rawFps, 15, 1000);
 }
 
 static std::wstring Trim(const std::wstring& s) {
@@ -122,13 +112,62 @@ static bool ParseBoolValue(const std::wstring& s, bool fallback) {
     return fallback;
 }
 
-static FpsMode ParseMode(const std::wstring& s) {
-    std::wstring m = ToLower(StripInlineCommentAndQuotes(s));
-    if (m == L"smart") return FpsMode::Smart;
-    if (m == L"always" || m == L"unlock" || m == L"unlock_all") return FpsMode::Always;
-    if (m == L"cap60" || m == L"60") return FpsMode::Cap60;
-    if (m == L"off" || m == L"passthrough" || m == L"original") return FpsMode::Off;
-    return FpsMode::Always;
+std::vector<int> ParsePresetsString(const std::wstring& raw, int refreshRate) {
+    std::wstring cleaned = StripInlineCommentAndQuotes(raw);
+    std::vector<int> result;
+
+    auto addUnique = [&](int val) {
+        if (std::find(result.begin(), result.end(), val) == result.end()) {
+            result.push_back(val);
+        }
+    };
+
+    size_t pos = 0;
+    while (pos <= cleaned.size()) {
+        size_t comma = cleaned.find(L',', pos);
+        std::wstring token = (comma == std::wstring::npos) ? cleaned.substr(pos) : cleaned.substr(pos, comma - pos);
+        std::wstring lower = ToLower(Trim(token));
+        if (!lower.empty()) {
+            if (lower == L"max" || lower == L"unlimited" || lower == L"inf") {
+                addUnique(-1);
+            } else if (lower == L"auto" || lower == L"native" || lower == L"refresh") {
+                addUnique(ResolveFpsValue(0, refreshRate));
+            } else {
+                int parsed = 0;
+                if (TryParseIntAutoBase(lower, parsed)) {
+                    addUnique(ResolveFpsValue(parsed, refreshRate));
+                }
+            }
+        }
+        if (comma == std::wstring::npos) break;
+        pos = comma + 1;
+    }
+
+    if (result.empty()) {
+        addUnique(60);
+        addUnique(120);
+        addUnique(ResolveFpsValue(0, refreshRate));
+        addUnique(-1);
+    }
+    return result;
+}
+
+int NextPresetFps(int currentFps, const std::vector<int>& presets) {
+    if (presets.empty()) return currentFps;
+    for (size_t i = 0; i < presets.size(); ++i) {
+        if (presets[i] == currentFps) {
+            return presets[(i + 1) % presets.size()];
+        }
+    }
+    if (currentFps > 0) {
+        for (int p : presets) {
+            if (p > currentFps) return p;
+        }
+        for (int p : presets) {
+            if (p < 0) return p;
+        }
+    }
+    return presets.front();
 }
 
 static bool DecodeBytesToWide(const char* data, size_t len, UINT codePage, DWORD flags, std::wstring& out) {
@@ -179,7 +218,6 @@ static bool ReadIniFileToWide(const std::wstring& iniPath, std::wstring& outText
         return true;
     }
 
-    // UTF-16 LE BOM
     if (raw.size() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
         size_t wlen = (raw.size() - 2) / 2;
         outText.resize(wlen);
@@ -189,7 +227,6 @@ static bool ReadIniFileToWide(const std::wstring& iniPath, std::wstring& outText
         return true;
     }
 
-    // UTF-16 BE BOM
     if (raw.size() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) {
         size_t wlen = (raw.size() - 2) / 2;
         outText.resize(wlen);
@@ -199,7 +236,6 @@ static bool ReadIniFileToWide(const std::wstring& iniPath, std::wstring& outText
         return true;
     }
 
-    // UTF-8 BOM (strip 3-byte BOM)
     size_t offset = 0;
     if (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
         offset = 3;
@@ -261,50 +297,32 @@ static std::unordered_map<std::wstring, std::wstring> ParseGeneralSection(const 
 
 static void WriteDefaultIni(const std::wstring& iniPath) {
     static const char* kDefaultIni =
-        "; PCR 日服 DMM 端帧率插件配置 (pcr_fps.ini)\r\n"
-        "; 修改后可在游戏窗口前台按 F11 热重载，无需重启游戏。\r\n"
+        "; Priconne DMM FPS Unlocker 配置文件 (pcr_fps.ini)\r\n"
+        "; 游戏前台热键: F9 切换档位 | F10 开关解锁/原版 | F11 热重载配置\r\n"
         "\r\n"
         "[General]\r\n"
-        "; 总开关: 1=启用, 0=关闭\r\n"
+        "; 目标帧率: 0=自动采用主显示器刷新率, -1=无限制, 或指定数值如 60 / 120 / 144\r\n"
+        "fps = 0\r\n"
+        "\r\n"
+        "; F9 循环切换档位 (逗号分隔; 0=主显示器刷新率并自动去重, -1=无限制)\r\n"
+        "presets = 60, 120, 0, -1\r\n"
+        "\r\n"
+        "; 默认开启解锁: 1=开启, 0=关闭(原版帧率)\r\n"
         "enabled = 1\r\n"
         "\r\n"
-        "; 模式 (游戏前台按 F9 可实时循环切换):\r\n"
-        ";   always = 全局解锁至 menu_fps（默认；实测战斗逻辑按固定 60Hz 步进，144fps 无倍速）\r\n"
-        ";   smart  = 智能高帧：界面与切页保持 menu_fps，持续请求 >= battle_threshold 超过 battle_delay_ms 后回落 battle_fps\r\n"
-        ";   cap60  = 全局常驻 60fps\r\n"
-        ";   off    = 透传原版帧率（仅记录日志）\r\n"
-        "mode = always\r\n"
-        "\r\n"
-        "; 界面/非战斗目标帧率: 0=自动采用当前主显示器刷新率, -1=无上限, 或具体数值如 144 / 120 / 60\r\n"
-        "menu_fps = 144\r\n"
-        "\r\n"
-        "; 战斗目标帧率（smart 模式生效，建议保持 60 避免影响战斗逻辑帧）\r\n"
-        "battle_fps = 60\r\n"
-        "\r\n"
-        "; smart 模式判定阈值: 游戏请求帧率 >= 该值时进入高帧观察\r\n"
-        "battle_threshold = 55\r\n"
-        "\r\n"
-        "; smart 模式进战防抖(毫秒): 持续请求 >= battle_threshold 超过该时长才切 battle_fps\r\n"
-        "; PCR 每次切页/弹窗会短暂请求 60fps 约 0.5~2.2 秒，设 3000 可避免切页掉帧\r\n"
-        "battle_delay_ms = 3000\r\n"
-        "\r\n"
-        "; 强制关闭垂直同步 (vSyncCount=0)，确保 targetFrameRate 精确生效: 1=是, 0=跟随游戏\r\n"
-        "disable_vsync = 1\r\n"
-        "\r\n"
-        "; 窗口失焦(切后台)时自动降帧: 0=不降帧, 例如 30=后台降到 30fps\r\n"
+        "; 窗口切后台时自动降帧: 0=不降帧, 例如 30=后台降到 30fps\r\n"
         "background_fps = 0\r\n"
         "\r\n"
-        "; 在游戏窗口标题栏实时显示 FPS、模式与开关状态: 1=开启, 0=关闭\r\n"
+        "; 在游戏窗口标题栏显示实时 FPS 与当前档位: 1=显示, 0=隐藏\r\n"
         "show_fps_in_title = 1\r\n"
         "\r\n"
-        "; 热键虚拟键码 (十六进制或十进制, 0=禁用):\r\n"
-        ";   0x78=F9 切换模式, 0x79=F10 开关插件, 0x7A=F11 热重载配置\r\n"
-        "mode_key = 0x78\r\n"
+        "; 热键虚拟键码 (十六进制或十进制, 0=禁用): 0x78=F9, 0x79=F10, 0x7A=F11\r\n"
+        "cycle_key = 0x78\r\n"
         "toggle_key = 0x79\r\n"
         "reload_key = 0x7A\r\n"
         "\r\n"
-        "; 日志开关: 1=写入同目录 pcr_fps.log, 0=关闭\r\n"
-        "log = 1\r\n";
+        "; 运行日志 (排查问题时改为 1 并按 F11): 1=写入 pcr_fps.log, 0=关闭\r\n"
+        "log = 0\r\n";
 
     HANDLE hFile = CreateFileW(iniPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile != INVALID_HANDLE_VALUE) {
@@ -332,47 +350,18 @@ PluginConfig LoadPluginConfig(const std::wstring& iniPath, bool writeDefaultIfMi
         return (it != kv.end()) ? it->second : std::wstring(def);
     };
 
+    int refreshRate = QueryPrimaryRefreshRate();
+
     cfg.enabled           = ParseBoolValue(readStr(L"enabled", L"1"), true);
-    cfg.mode              = ParseMode(readStr(L"mode", L"always"));
-    cfg.menu_fps          = ParseIntAutoBase(readStr(L"menu_fps", L"144"), 144);
-    cfg.battle_fps        = ParseIntAutoBase(readStr(L"battle_fps", L"60"), 60);
-    cfg.battle_threshold  = ParseIntAutoBase(readStr(L"battle_threshold", L"55"), 55);
-    cfg.battle_delay_ms   = ParseIntAutoBase(readStr(L"battle_delay_ms", L"3000"), 3000);
-    cfg.disable_vsync     = ParseBoolValue(readStr(L"disable_vsync", L"1"), true);
+    cfg.fps               = ParseIntAutoBase(readStr(L"fps", L"0"), 0);
+    cfg.resolved_fps      = ResolveFpsValue(cfg.fps, refreshRate);
+    cfg.presets           = ParsePresetsString(readStr(L"presets", L"60, 120, 0, -1"), refreshRate);
     cfg.background_fps    = ParseIntAutoBase(readStr(L"background_fps", L"0"), 0);
     cfg.show_fps_in_title = ParseBoolValue(readStr(L"show_fps_in_title", L"1"), true);
-    cfg.mode_key          = ParseIntAutoBase(readStr(L"mode_key", L"0x78"), 0x78);
+    cfg.cycle_key         = ParseIntAutoBase(readStr(L"cycle_key", L"0x78"), 0x78);
     cfg.toggle_key        = ParseIntAutoBase(readStr(L"toggle_key", L"0x79"), 0x79);
     cfg.reload_key        = ParseIntAutoBase(readStr(L"reload_key", L"0x7A"), 0x7A);
-    cfg.log               = ParseBoolValue(readStr(L"log", L"1"), true);
-
-    if (cfg.menu_fps == 0) {
-        cfg.resolved_menu_fps = QueryPrimaryRefreshRate();
-    } else if (cfg.menu_fps < 0) {
-        cfg.resolved_menu_fps = -1;
-    } else {
-        cfg.resolved_menu_fps = std::clamp(cfg.menu_fps, 15, 1000);
-    }
-
-    if (cfg.battle_fps < 0) {
-        cfg.battle_fps = -1;
-    } else if (cfg.battle_fps == 0) {
-        cfg.battle_fps = 60;
-    } else {
-        cfg.battle_fps = std::clamp(cfg.battle_fps, 15, 1000);
-    }
-
-    if (cfg.battle_threshold < 1) {
-        cfg.battle_threshold = 55;
-    } else if (cfg.battle_threshold > 1000) {
-        cfg.battle_threshold = 1000;
-    }
-
-    if (cfg.battle_delay_ms < 0) {
-        cfg.battle_delay_ms = 0;
-    } else if (cfg.battle_delay_ms > 30000) {
-        cfg.battle_delay_ms = 30000;
-    }
+    cfg.log               = ParseBoolValue(readStr(L"log", L"0"), false);
 
     if (cfg.background_fps <= 0) {
         cfg.background_fps = 0;
@@ -380,8 +369,8 @@ PluginConfig LoadPluginConfig(const std::wstring& iniPath, bool writeDefaultIfMi
         cfg.background_fps = std::clamp(cfg.background_fps, 1, 1000);
     }
 
-    if (cfg.mode_key < 0 || cfg.mode_key > 0xFE) {
-        cfg.mode_key = 0x78;
+    if (cfg.cycle_key < 0 || cfg.cycle_key > 0xFE) {
+        cfg.cycle_key = 0x78;
     }
     if (cfg.toggle_key < 0 || cfg.toggle_key > 0xFE) {
         cfg.toggle_key = 0x79;
@@ -392,35 +381,117 @@ PluginConfig LoadPluginConfig(const std::wstring& iniPath, bool writeDefaultIfMi
     return cfg;
 }
 
-int ComputeEffectiveFps(int gameRequested, const PluginConfig& cfg, bool isBg, bool battleConfirmed) {
-    if (!cfg.enabled || cfg.mode == FpsMode::Off) {
+bool SaveFpsToIni(const std::wstring& iniPath, int fpsValue) {
+    if (GetFileAttributesW(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        WriteDefaultIni(iniPath);
+    }
+
+    std::wstring text;
+    if (!ReadIniFileToWide(iniPath, text)) {
+        return false;
+    }
+
+    std::wstring newLine = L"fps = " + std::to_wstring(fpsValue);
+    std::wstring output;
+    output.reserve(text.size() + 32);
+
+    std::wstring currentSection;
+    bool replaced = false;
+    bool hasGeneral = false;
+    size_t insertAfterGeneralPos = std::wstring::npos;
+
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t eol = text.find_first_of(L"\r\n", pos);
+        std::wstring line = (eol == std::wstring::npos) ? text.substr(pos) : text.substr(pos, eol - pos);
+        std::wstring newlineSeq;
+        if (eol == std::wstring::npos) {
+            pos = text.size() + 1;
+        } else if (text[eol] == L'\r' && eol + 1 < text.size() && text[eol + 1] == L'\n') {
+            newlineSeq = L"\r\n";
+            pos = eol + 2;
+        } else {
+            newlineSeq = text.substr(eol, 1);
+            pos = eol + 1;
+        }
+
+        std::wstring t = Trim(line);
+        if (!t.empty() && t[0] == L'[') {
+            size_t close = t.find(L']');
+            if (close != std::wstring::npos) {
+                currentSection = ToLower(Trim(t.substr(1, close - 1)));
+                if (currentSection == L"general") {
+                    hasGeneral = true;
+                }
+            }
+            output += line;
+            output += newlineSeq;
+            if (currentSection == L"general" && insertAfterGeneralPos == std::wstring::npos) {
+                insertAfterGeneralPos = output.size();
+            }
+            continue;
+        }
+
+        if (!replaced && currentSection == L"general" && !t.empty() && t[0] != L';' && t[0] != L'#') {
+            size_t eq = t.find(L'=');
+            if (eq != std::wstring::npos && ToLower(Trim(t.substr(0, eq))) == L"fps") {
+                output += newLine;
+                output += newlineSeq.empty() ? L"\r\n" : newlineSeq;
+                replaced = true;
+                continue;
+            }
+        }
+
+        output += line;
+        output += newlineSeq;
+    }
+
+    if (!replaced) {
+        if (hasGeneral && insertAfterGeneralPos != std::wstring::npos) {
+            output.insert(insertAfterGeneralPos, newLine + L"\r\n");
+        } else {
+            if (!output.empty() && output.back() != L'\n') output += L"\r\n";
+            output += L"[General]\r\n" + newLine + L"\r\n";
+        }
+    }
+
+    int needed = WideCharToMultiByte(CP_UTF8, 0, output.data(), static_cast<int>(output.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return false;
+    std::string utf8(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, output.data(), static_cast<int>(output.size()), utf8.data(), needed, nullptr, nullptr);
+
+    std::wstring tmpPath = iniPath + L".tmp";
+    HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    BOOL ok = WriteFile(hFile, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+    CloseHandle(hFile);
+    if (!ok || written != utf8.size()) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), iniPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+int ComputeEffectiveFps(int gameRequested, const PluginConfig& cfg, bool isBg) {
+    if (!cfg.enabled) {
         return gameRequested;
     }
     if (isBg && cfg.background_fps > 0) {
         return cfg.background_fps;
     }
-    switch (cfg.mode) {
-        case FpsMode::Smart:
-            if (battleConfirmed) {
-                return cfg.battle_fps;
-            }
-            return cfg.resolved_menu_fps;
-        case FpsMode::Always:
-            return cfg.resolved_menu_fps;
-        case FpsMode::Cap60:
-            return 60;
-        case FpsMode::Off:
-        default:
-            return gameRequested;
-    }
+    return cfg.resolved_fps;
 }
 
 int ComputeEffectiveVsync(int gameRequested, const PluginConfig& cfg) {
-    if (!cfg.enabled || cfg.mode == FpsMode::Off) {
+    if (!cfg.enabled) {
         return gameRequested;
     }
-    if (cfg.disable_vsync) {
-        return 0;
-    }
-    return gameRequested;
+    return 0;
 }

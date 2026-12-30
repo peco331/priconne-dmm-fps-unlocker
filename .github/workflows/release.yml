@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches VERSION and extract release notes
+        shell: pwsh
+        run: python scripts/release_notes.py "${{ github.ref_name }}" dist/release-notes.md
+
+      - name: Build dxgi.dll
+        shell: pwsh
+        run: .\build.ps1
+
+      - name: Run unit tests and DLL proxy verification
+        shell: pwsh
+        run: .\tests\run_tests.ps1
+
+      - name: Package zip and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $stage = "dist/stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Force "dist/dxgi.dll","dist/pcr_fps.ini","install.bat","uninstall.bat","install.ps1","uninstall.ps1","README.md","CHANGELOG.md","LICENSE" $stage
+          $zip = "dist/PriconneDmmFpsUnlocker-$tag-win64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+
+          # Smoke test unpacked release layout
+          python tests/verify_dll.py "$stage/dxgi.dll"
+
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLower()
+          "$hash  $(Split-Path $zip -Leaf)" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $zip = "dist/PriconneDmmFpsUnlocker-$tag-win64.zip"
+          gh release create $tag $zip "dist/SHA256SUMS.txt" `
+            --title $tag `
+            --notes-file "dist/release-notes.md" `
+            --verify-tag

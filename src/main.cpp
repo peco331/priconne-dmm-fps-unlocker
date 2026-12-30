@@ -14,6 +14,10 @@
 #include "MinHook.h"
 #include "config.h"
 
+#ifndef PCR_FPS_VERSION
+#define PCR_FPS_VERSION "dev"
+#endif
+
 namespace {
 
 using Il2CppResolveIcallFn = void* (__cdecl*)(const char* name);
@@ -42,7 +46,7 @@ std::wstring g_logPath;
 std::mutex g_logMutex;
 HANDLE g_logHandle = INVALID_HANDLE_VALUE;
 bool g_logCreatedOnce = false;
-std::atomic<bool> g_logEnabled{true};
+std::atomic<bool> g_logEnabled{false};
 
 // All FPS/config policy state is protected by g_stateMutex.
 // Rule: NEVER call LogMsg() or acquire g_logMutex while holding g_stateMutex.
@@ -52,9 +56,6 @@ uint64_t g_cfgVersion = 1;
 int g_lastGameRequestedFps = 30;
 int g_lastAppliedFps = -999;
 bool g_isBackground = false;
-bool g_highFpsActive = false;
-ULONGLONG g_highFpsSinceMs = 0;
-bool g_battleConfirmed = false;
 
 // Original Unity icall trampolines / pointers
 SetIntIcallFn g_origSetTargetFrameRate  = nullptr;
@@ -160,27 +161,18 @@ std::wstring GetModuleDirectory(HMODULE mod) {
     return std::wstring(path);
 }
 
+std::string FormatPresetsForLog(const std::vector<int>& presets) {
+    std::string out;
+    for (size_t i = 0; i < presets.size(); ++i) {
+        if (i > 0) out += ",";
+        out += (presets[i] < 0) ? "MAX" : std::to_string(presets[i]);
+    }
+    return out;
+}
+
 PluginConfig GetConfigSnapshot() {
     std::lock_guard<std::mutex> lk(g_stateMutex);
     return g_cfg;
-}
-
-// Re-evaluates high-FPS / battle confirmation state under g_stateMutex.
-void UpdateBattleStateLocked(int gameReq, ULONGLONG nowMs) {
-    bool isHigh = (gameReq >= g_cfg.battle_threshold);
-    if (isHigh) {
-        if (!g_highFpsActive) {
-            g_highFpsActive = true;
-            g_highFpsSinceMs = nowMs;
-            g_battleConfirmed = (g_cfg.battle_delay_ms <= 0);
-        } else if (!g_battleConfirmed && (nowMs - g_highFpsSinceMs) >= static_cast<ULONGLONG>(g_cfg.battle_delay_ms)) {
-            g_battleConfirmed = true;
-        }
-    } else {
-        g_highFpsActive = false;
-        g_highFpsSinceMs = 0;
-        g_battleConfirmed = false;
-    }
 }
 
 void ApplyCurrentPolicy(const char* reason) {
@@ -192,17 +184,13 @@ void ApplyCurrentPolicy(const char* reason) {
     int gameVsync = g_lastGameRequestedVsync.load(std::memory_order_relaxed);
     int targetVsync = 0;
     bool isBgSnapshot = false;
-    bool battleSnapshot = false;
 
     {
         std::lock_guard<std::mutex> lk(g_stateMutex);
-        ULONGLONG nowMs = GetTickCount64();
         gameFps = g_lastGameRequestedFps;
-        UpdateBattleStateLocked(gameFps, nowMs);
         cfgSnapshot = g_cfg;
         isBgSnapshot = g_isBackground;
-        battleSnapshot = g_battleConfirmed;
-        targetFps = ComputeEffectiveFps(gameFps, cfgSnapshot, isBgSnapshot, battleSnapshot);
+        targetFps = ComputeEffectiveFps(gameFps, cfgSnapshot, isBgSnapshot);
         targetVsync = ComputeEffectiveVsync(gameVsync, cfgSnapshot);
         g_lastAppliedFps = targetFps;
         if (g_origSetTargetFrameRate) {
@@ -210,9 +198,9 @@ void ApplyCurrentPolicy(const char* reason) {
         }
     }
 
-    LogMsg("[%s] enabled=%d mode=%s bg=%d battle=%d game_fps=%d -> applied_fps=%d, pending_vsync=%d (game_vsync=%d)",
-           reason, cfgSnapshot.enabled ? 1 : 0, FpsModeToString(cfgSnapshot.mode), isBgSnapshot ? 1 : 0,
-           battleSnapshot ? 1 : 0, gameFps, targetFps, targetVsync, gameVsync);
+    LogMsg("[%s] enabled=%d bg=%d game_fps=%d -> applied_fps=%d, pending_vsync=%d (game_vsync=%d)",
+           reason, cfgSnapshot.enabled ? 1 : 0, isBgSnapshot ? 1 : 0,
+           gameFps, targetFps, targetVsync, gameVsync);
 }
 
 void SyncVsyncOnMainThread(const PluginConfig& cfg, uint64_t cfgVersion) {
@@ -233,8 +221,8 @@ void SyncVsyncOnMainThread(const PluginConfig& cfg, uint64_t cfgVersion) {
         g_origSetVSyncCount(targetVsync);
         g_lastAppliedVsync.store(targetVsync, std::memory_order_relaxed);
         g_appliedVsyncVersion.store(cfgVersion, std::memory_order_release);
-        LogMsg("[main_thread_vsync] game_vsync=%d -> applied_vsync=%d (enabled=%d disable_vsync=%d)",
-               gameVsync, targetVsync, cfg.enabled ? 1 : 0, cfg.disable_vsync ? 1 : 0);
+        LogMsg("[main_thread_vsync] game_vsync=%d -> applied_vsync=%d (enabled=%d)",
+               gameVsync, targetVsync, cfg.enabled ? 1 : 0);
     }
 }
 
@@ -244,22 +232,18 @@ void __cdecl Hook_SetTargetFrameRate(int value) {
     PluginConfig cfgSnapshot;
     uint64_t versionSnapshot = 0;
     bool isBgSnapshot = false;
-    bool battleSnapshot = false;
     int prevReq = 0;
     int prevApplied = 0;
     int applied = 0;
 
     {
         std::lock_guard<std::mutex> lk(g_stateMutex);
-        ULONGLONG nowMs = GetTickCount64();
         prevReq = g_lastGameRequestedFps;
         g_lastGameRequestedFps = value;
-        UpdateBattleStateLocked(value, nowMs);
         cfgSnapshot = g_cfg;
         versionSnapshot = g_cfgVersion;
         isBgSnapshot = g_isBackground;
-        battleSnapshot = g_battleConfirmed;
-        applied = ComputeEffectiveFps(value, cfgSnapshot, isBgSnapshot, battleSnapshot);
+        applied = ComputeEffectiveFps(value, cfgSnapshot, isBgSnapshot);
         prevApplied = g_lastAppliedFps;
         g_lastAppliedFps = applied;
         if (g_origSetTargetFrameRate) {
@@ -270,9 +254,8 @@ void __cdecl Hook_SetTargetFrameRate(int value) {
     SyncVsyncOnMainThread(cfgSnapshot, versionSnapshot);
 
     if (value != prevReq || applied != prevApplied) {
-        LogMsg("[set_targetFrameRate] game_req=%d -> applied=%d (enabled=%d mode=%s battle=%d bg=%d)",
-               value, applied, cfgSnapshot.enabled ? 1 : 0, FpsModeToString(cfgSnapshot.mode),
-               battleSnapshot ? 1 : 0, isBgSnapshot ? 1 : 0);
+        LogMsg("[set_targetFrameRate] game_req=%d -> applied=%d (enabled=%d bg=%d)",
+               value, applied, cfgSnapshot.enabled ? 1 : 0, isBgSnapshot ? 1 : 0);
     }
 }
 
@@ -362,14 +345,10 @@ HWND FindGameWindow() {
 
 void UpdateWindowTitle(double measuredFps, bool hasMeasuredFps, const wchar_t* flashTag) {
     PluginConfig cfg;
-    int appliedFps = 0;
-    bool battleConfirmed = false;
     bool isBg = false;
     {
         std::lock_guard<std::mutex> lk(g_stateMutex);
         cfg = g_cfg;
-        appliedFps = g_lastAppliedFps;
-        battleConfirmed = g_battleConfirmed;
         isBg = g_isBackground;
     }
 
@@ -386,36 +365,33 @@ void UpdateWindowTitle(double measuredFps, bool hasMeasuredFps, const wchar_t* f
         return;
     }
 
-    const wchar_t* modeW = L"smart";
-    switch (cfg.mode) {
-        case FpsMode::Smart:  modeW = battleConfirmed ? L"smart/battle" : L"smart"; break;
-        case FpsMode::Always: modeW = L"always"; break;
-        case FpsMode::Cap60:  modeW = L"cap60"; break;
-        case FpsMode::Off:    modeW = L"off"; break;
-    }
-
-    wchar_t title[256] = {};
     wchar_t fpsBuf[48] = {};
     if (hasMeasuredFps) {
         swprintf_s(fpsBuf, L"%d FPS", static_cast<int>(measuredFps + 0.5));
-    } else if (appliedFps > 0) {
-        swprintf_s(fpsBuf, L"cap %d", appliedFps);
+    } else if (!cfg.enabled) {
+        wcscpy_s(fpsBuf, L"OFF");
+    } else if (cfg.resolved_fps < 0) {
+        wcscpy_s(fpsBuf, L"MAX");
     } else {
-        wcscpy_s(fpsBuf, L"uncapped");
+        swprintf_s(fpsBuf, L"%d FPS", cfg.resolved_fps);
     }
 
+    wchar_t tierBuf[32] = {};
     if (!cfg.enabled) {
-        if (flashTag && flashTag[0]) {
-            swprintf_s(title, L"PrincessConnectReDive  [%s | OFF | %s]", fpsBuf, flashTag);
-        } else {
-            swprintf_s(title, L"PrincessConnectReDive  [%s | OFF]", fpsBuf);
-        }
+        wcscpy_s(tierBuf, L"OFF");
     } else if (isBg && cfg.background_fps > 0) {
-        swprintf_s(title, L"PrincessConnectReDive  [%s | %s | BG]", fpsBuf, modeW);
-    } else if (flashTag && flashTag[0]) {
-        swprintf_s(title, L"PrincessConnectReDive  [%s | %s | %s]", fpsBuf, modeW, flashTag);
+        swprintf_s(tierBuf, L"BG %d", cfg.background_fps);
+    } else if (cfg.resolved_fps < 0) {
+        wcscpy_s(tierBuf, L"MAX");
     } else {
-        swprintf_s(title, L"PrincessConnectReDive  [%s | %s]", fpsBuf, modeW);
+        swprintf_s(tierBuf, L"Cap %d", cfg.resolved_fps);
+    }
+
+    wchar_t title[256] = {};
+    if (flashTag && flashTag[0]) {
+        swprintf_s(title, L"PrincessConnectReDive  [%s | %s | %s]", fpsBuf, tierBuf, flashTag);
+    } else {
+        swprintf_s(title, L"PrincessConnectReDive  [%s | %s]", fpsBuf, tierBuf);
     }
 
     std::wstring nextTitle(title);
@@ -454,7 +430,7 @@ bool InRanges(uintptr_t addr, const std::vector<AddrRange>& ranges) {
 }
 
 const uint8_t* FindExactCStringInRange(const AddrRange& range, const char* needle) {
-    size_t len = strlen(needle) + 1;  // include trailing NUL
+    size_t len = strlen(needle) + 1;
     if (range.end <= range.start || (range.end - range.start) < len) return nullptr;
 
     const uint8_t* base = reinterpret_cast<const uint8_t*>(range.start);
@@ -497,7 +473,7 @@ bool IsValidIcallNamePtr(uintptr_t ptr, const std::vector<AddrRange>& rdataRange
 }
 
 // Tier-1 resolver: reads UnityPlayer.dll's own unpacked .rdata icall registration tables
-// (parallel s_Funcs[N] and s_Names[N] arrays) without touching CrackProof-packed GameAssembly.dll.
+// (parallel s_Funcs[N] and s_Names[N] arrays) without touching GameAssembly.dll.
 bool ResolveIcallsFromUnityPlayer(ResolvedIcalls& out) {
     HMODULE hUnity = GetModuleHandleW(L"UnityPlayer.dll");
     if (!hUnity) return false;
@@ -646,7 +622,7 @@ bool ResolveIcallsFromUnityPlayer(ResolvedIcalls& out) {
 }
 
 // Tier-2 fallback resolver: uses GameAssembly.dll!il2cpp_resolve_icall after confirming
-// GameAssembly's code page is executable and IL2CPP domain initialization has completed.
+// executable mapping and IL2CPP domain readiness.
 bool ResolveIcallsFromGameAssembly(HMODULE hGameAssembly, ResolvedIcalls& out) {
     auto resolveIcall = reinterpret_cast<Il2CppResolveIcallFn>(
         GetProcAddress(hGameAssembly, "il2cpp_resolve_icall"));
@@ -808,19 +784,16 @@ void RunWorkerLoop() {
         g_cfgVersion = 1;
     }
 
-    LogMsg("pcr-dmm-fps (dxgi proxy) initialized (pid=%lu, mode=%s, enabled=%d, menu_fps=%d[resolved=%d], battle_fps=%d, threshold=%d, battle_delay_ms=%d, disable_vsync=%d, bg_fps=%d, title=%d, mode_key=0x%X, toggle=0x%X, reload=0x%X)",
+    LogMsg("priconne-dmm-fps-unlocker v%s (dxgi proxy) initialized (pid=%lu, enabled=%d, fps=%d[resolved=%d], presets=[%s], bg_fps=%d, title=%d, cycle=0x%X, toggle=0x%X, reload=0x%X)",
+           PCR_FPS_VERSION,
            GetCurrentProcessId(),
-           FpsModeToString(initialCfg.mode),
            initialCfg.enabled ? 1 : 0,
-           initialCfg.menu_fps,
-           initialCfg.resolved_menu_fps,
-           initialCfg.battle_fps,
-           initialCfg.battle_threshold,
-           initialCfg.battle_delay_ms,
-           initialCfg.disable_vsync ? 1 : 0,
+           initialCfg.fps,
+           initialCfg.resolved_fps,
+           FormatPresetsForLog(initialCfg.presets).c_str(),
            initialCfg.background_fps,
            initialCfg.show_fps_in_title ? 1 : 0,
-           initialCfg.mode_key,
+           initialCfg.cycle_key,
            initialCfg.toggle_key,
            initialCfg.reload_key);
 
@@ -832,7 +805,7 @@ void RunWorkerLoop() {
         return;
     }
 
-    bool prevModeDown   = false;
+    bool prevCycleDown  = false;
     bool prevToggleDown = false;
     bool prevReloadDown = false;
     ULONGLONG lastHotkeyMs = 0;
@@ -855,23 +828,7 @@ void RunWorkerLoop() {
         bool isFg = IsCurrentProcessForeground();
         bool titleNeedsImmediate = false;
 
-        // 1. Check Smart-mode sustained battle confirmation timer
-        bool battleJustConfirmed = false;
-        {
-            std::lock_guard<std::mutex> lk(g_stateMutex);
-            if (g_cfg.enabled && g_cfg.mode == FpsMode::Smart &&
-                g_highFpsActive && !g_battleConfirmed &&
-                (nowMs - g_highFpsSinceMs) >= static_cast<ULONGLONG>(g_cfg.battle_delay_ms)) {
-                g_battleConfirmed = true;
-                battleJustConfirmed = true;
-            }
-        }
-        if (battleJustConfirmed) {
-            ApplyCurrentPolicy("battle_confirmed");
-            titleNeedsImmediate = true;
-        }
-
-        // 2. Foreground/background throttle if configured
+        // 1. Foreground/background throttle if configured
         const char* bgReason = nullptr;
         {
             std::lock_guard<std::mutex> lk(g_stateMutex);
@@ -891,41 +848,48 @@ void RunWorkerLoop() {
             titleNeedsImmediate = true;
         }
 
-        // 3. Hotkeys (only when game window is foreground, 200ms debounce)
+        // 2. Hotkeys (only when game window is foreground, 200ms debounce)
         bool canTriggerKey = (nowMs - lastHotkeyMs) >= 200;
 
-        if (isFg && cfg.mode_key > 0) {
-            bool down = (GetAsyncKeyState(cfg.mode_key) & 0x8000) != 0;
-            if (down && !prevModeDown && canTriggerKey) {
+        if (isFg && cfg.cycle_key > 0) {
+            bool down = (GetAsyncKeyState(cfg.cycle_key) & 0x8000) != 0;
+            if (down && !prevCycleDown && canTriggerKey) {
                 lastHotkeyMs = nowMs;
+                int nextFps = 0;
                 {
                     std::lock_guard<std::mutex> lk(g_stateMutex);
                     g_cfg.enabled = true;
-                    g_cfg.mode = NextFpsMode(g_cfg.mode);
+                    nextFps = NextPresetFps(g_cfg.resolved_fps, g_cfg.presets);
+                    g_cfg.fps = nextFps;
+                    g_cfg.resolved_fps = nextFps;
                     ++g_cfgVersion;
                 }
-                ApplyCurrentPolicy("hotkey_mode");
-                flashTag = L"MODE CHANGED";
-                flashUntilMs = nowMs + 1500;
+                ApplyCurrentPolicy("hotkey_cycle");
+                bool saved = SaveFpsToIni(g_iniPath, nextFps);
+                LogMsg("Cycled FPS tier -> %d (saved=%d)", nextFps, saved ? 1 : 0);
+                flashTag = saved ? L"SAVED" : L"SET";
+                flashUntilMs = nowMs + 1200;
                 titleNeedsImmediate = true;
             }
-            prevModeDown = down;
+            prevCycleDown = down;
         } else {
-            prevModeDown = false;
+            prevCycleDown = false;
         }
 
         if (isFg && cfg.toggle_key > 0) {
             bool down = (GetAsyncKeyState(cfg.toggle_key) & 0x8000) != 0;
             if (down && !prevToggleDown && canTriggerKey) {
                 lastHotkeyMs = nowMs;
+                bool nowEnabled = false;
                 {
                     std::lock_guard<std::mutex> lk(g_stateMutex);
                     g_cfg.enabled = !g_cfg.enabled;
+                    nowEnabled = g_cfg.enabled;
                     ++g_cfgVersion;
                 }
                 ApplyCurrentPolicy("hotkey_toggle");
-                flashTag = L"TOGGLED";
-                flashUntilMs = nowMs + 1500;
+                flashTag = nowEnabled ? L"ON" : L"OFF";
+                flashUntilMs = nowMs + 1200;
                 titleNeedsImmediate = true;
             }
             prevToggleDown = down;
@@ -947,20 +911,16 @@ void RunWorkerLoop() {
                     g_cfg = reloaded;
                     ++g_cfgVersion;
                 }
-                LogMsg("Reloaded pcr_fps.ini (mode=%s, enabled=%d, menu_fps=%d[resolved=%d], battle_fps=%d, threshold=%d, battle_delay_ms=%d, disable_vsync=%d, bg_fps=%d, title=%d)",
-                       FpsModeToString(reloaded.mode),
+                LogMsg("Reloaded pcr_fps.ini (enabled=%d, fps=%d[resolved=%d], presets=[%s], bg_fps=%d, title=%d)",
                        reloaded.enabled ? 1 : 0,
-                       reloaded.menu_fps,
-                       reloaded.resolved_menu_fps,
-                       reloaded.battle_fps,
-                       reloaded.battle_threshold,
-                       reloaded.battle_delay_ms,
-                       reloaded.disable_vsync ? 1 : 0,
+                       reloaded.fps,
+                       reloaded.resolved_fps,
+                       FormatPresetsForLog(reloaded.presets).c_str(),
                        reloaded.background_fps,
                        reloaded.show_fps_in_title ? 1 : 0);
                 ApplyCurrentPolicy("hotkey_reload");
                 flashTag = L"RELOADED";
-                flashUntilMs = nowMs + 1500;
+                flashUntilMs = nowMs + 1200;
                 titleNeedsImmediate = true;
             }
             prevReloadDown = down;
@@ -968,7 +928,7 @@ void RunWorkerLoop() {
             prevReloadDown = false;
         }
 
-        // 4. Measure real Unity rendered FPS via QPC every ~500ms and update window titlebar
+        // 3. Measure real Unity rendered FPS via QPC every ~500ms and update window titlebar
         bool fpsTickDue = false;
         if (g_origGetRenderedFrameCnt && g_mainThreadSeen.load(std::memory_order_acquire) && qpcFreq.QuadPart > 0) {
             LARGE_INTEGER nowQpc = {};
